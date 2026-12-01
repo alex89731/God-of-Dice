@@ -6,6 +6,9 @@ from config import PREFIX
 
 
 class Basic(commands.Cog):
+    # Переключатель стиля вывода: True — единый компактный (Вариант 1), False — прежний формат
+    COMPACT_FORMAT = True
+
     def __init__(self, bot):
         self.bot = bot
 
@@ -32,20 +35,29 @@ class Basic(commands.Cog):
         successes = 1 if highest >= 4 else 0
         raises = (highest - 4) // 4 if highest >= 4 else 0
 
-        main_part = f"[{main_total}; d{sides}]"
-        wild_part = f" [{wild_total}; d6]" if wild else ""
+        if self.COMPACT_FORMAT:
+            if not wild and not explode and modifier == 0:
+                response = f"d{sides}: **{highest}**"
+            else:
+                parts = [f"d{sides} ({main_total})"]
+                if wild:
+                    parts.append(f"| d6 ({wild_total})")
+                if modifier != 0:
+                    mod_sign = "+" if modifier > 0 else "-"
+                    parts.append(f"{mod_sign} {abs(modifier)}")
+                response = f"{' '.join(parts)} = **{highest}**"
+        else:
+            main_part = f"[{main_total}; d{sides}]"
+            wild_part = f" [{wild_total}; d6]" if wild else ""
 
-        response = f"{main_part}{wild_part}"
-        if modifier != 0:
-            response += f" {modifier:+d}"
-        response += f" = **{highest}**"
+            response = f"{main_part}{wild_part}"
+            if modifier != 0:
+                response += f" {modifier:+d}"
+            response += f" = **{highest}**"
 
         is_snake_eyes = False
-        if check_crit:
-            if wild:
-                if main_rolls[0] == 1 and wild_rolls[0] == 1:
-                    is_snake_eyes = True
-            elif main_rolls[0] == 1:
+        if check_crit and wild:
+            if main_rolls[0] == 1 and wild_rolls[0] == 1:
                 is_snake_eyes = True
 
         if is_snake_eyes:
@@ -56,7 +68,78 @@ class Basic(commands.Cog):
 
         return response
 
+    def roll_expression(self, expr: str, explode: bool = False) -> tuple[bool, int, str]:
+        """Разбирает и бросает сложное выражение вида d8+d6+2."""
+        expr_clean = expr.replace(' ', '').lower()
+        raw_parts = re.split(r'(?=[+-])', expr_clean)
+
+        if raw_parts and raw_parts[0] and raw_parts[0][0] not in '+-':
+            raw_parts[0] = '+' + raw_parts[0]
+
+        parts = [p for p in raw_parts if p]
+        if not parts:
+            return False, 0, "Ошибка: пустое выражение"
+
+        total = 0
+        display_parts = []
+        has_dice = False
+
+        for i, part in enumerate(parts):
+            sign_char = part[0]
+            val_part = part[1:]
+            sign = -1 if sign_char == '-' else 1
+
+            match = re.match(r'^(\d*)d(\d+)$', val_part)
+            if match:
+                has_dice = True
+                count_str, sides_str = match.groups()
+                count = int(count_str) if count_str else 1
+                sides = int(sides_str)
+
+                if not 1 <= count <= 100:
+                    return False, 0, "Ошибка: количество кубиков должно быть от 1 до 100"
+                if not 2 <= sides <= 9999:
+                    return False, 0, "Ошибка: количество граней должно быть от 2 до 9999"
+
+                rolls = []
+                part_sum = 0
+                for _ in range(count):
+                    die_total, _ = self.roll_single(sides, explode=explode)
+                    rolls.append(str(die_total))
+                    part_sum += die_total
+
+                total += sign * part_sum
+                die_label = f"{count}d{sides}" if count > 1 else f"d{sides}"
+                term_str = f"{die_label} ({' + '.join(rolls)})"
+
+                if i == 0:
+                    display_parts.append(f"-{term_str}" if sign < 0 else term_str)
+                else:
+                    display_parts.append(f"{sign_char} {term_str}")
+
+            elif val_part.isdigit():
+                mod = int(val_part)
+                total += sign * mod
+                if i == 0:
+                    display_parts.append(f"-{mod}" if sign < 0 else str(mod))
+                else:
+                    display_parts.append(f"{sign_char} {mod}")
+            else:
+                return False, 0, f"Ошибка: неверная часть в выражении '{part}'"
+
+        if not has_dice:
+            return False, 0, "Ошибка: в выражении нет кубиков"
+
+        response = f"{' '.join(display_parts)} = **{total}**"
+        return True, total, response
+
     def roll_damage(self, expr: str) -> tuple[int, str]:
+        if self.COMPACT_FORMAT:
+            ok, total, response = self.roll_expression(expr, explode=True)
+            if ok:
+                return total, f"{response} урона"
+            return 0, response
+
         expr = expr.replace(' ', '').lower()
         
         # Разбиваем выражение на части (3d6, +2, -d4 и т.д.)
@@ -81,11 +164,16 @@ class Basic(commands.Cog):
             sign = -1 if sign_char == '-' else 1
 
             # Проверяем, является ли часть броском кубиков (e.g., "3d6")
-            match = re.match(r'(\d*)d(\d+)', val_part)
+            match = re.match(r'^(\d*)d(\d+)$', val_part)
             if match:
                 count_str, sides_str = match.groups()
                 count = int(count_str) if count_str else 1
                 sides = int(sides_str)
+
+                if not 1 <= count <= 100:
+                    return 0, "Ошибка: количество кубиков должно быть от 1 до 100"
+                if not 2 <= sides <= 9999:
+                    return 0, "Ошибка: количество граней должно быть от 2 до 9999"
 
                 rolls = []
                 part_sum = 0
@@ -177,8 +265,8 @@ class Basic(commands.Cog):
                     return
                 benny_msg = msg
 
-        # Навыки: !s8+2 !e10-1 !d6
-        skill_match = re.match(r'^!(\d+)?([sed])(\d{1,2})([+-]\d+)?$', content, re.IGNORECASE)
+        # Навыки: !s8+2 !e10-1 !d6 !d100 !d9999
+        skill_match = re.match(r'^!(\d+)?([sed])(\d{1,4})([+-]\d+)?$', content, re.IGNORECASE)
         if skill_match:
             count_str, mode, sides_str, mod_str = skill_match.groups()
 
@@ -188,7 +276,7 @@ class Basic(commands.Cog):
                 return
 
             sides = int(sides_str)
-            if not 2 <= sides <= 100:
+            if not 2 <= sides <= 9999:
                 return
 
             modifier = int(mod_str) if mod_str else 0
@@ -198,14 +286,18 @@ class Basic(commands.Cog):
                 rolls = [random.randint(1, sides) for _ in range(count)]
                 total = sum(rolls) + modifier
                 rolls_str = ' + '.join(map(str, rolls))
-                mod_str_display = f" {modifier:+d}" if modifier != 0 else ""
-                response_text = f"{count}d{sides}: ({rolls_str}){mod_str_display} = **{total}**"
+                if self.COMPACT_FORMAT:
+                    mod_str_display = f" {'+' if modifier > 0 else '-'} {abs(modifier)}" if modifier != 0 else ""
+                    response_text = f"{count}d{sides} ({rolls_str}){mod_str_display} = **{total}**"
+                else:
+                    mod_str_display = f" {modifier:+d}" if modifier != 0 else ""
+                    response_text = f"{count}d{sides}: ({rolls_str}){mod_str_display} = **{total}**"
                 await message.reply(response_text + benny_msg, mention_author=False)
                 return
 
             wild = (mode == 's')
             explode = (mode != 'd')
-            check_crit = (mode != 'd')
+            check_crit = (mode == 's')
 
             results = []
             for _ in range(count):
@@ -220,12 +312,23 @@ class Basic(commands.Cog):
         damage_match = re.match(r'^!(.+?)!$', content)
         if damage_match:
             expr = damage_match.group(1)
-            if len(expr) > 50:
+            if len(expr) > 100:
                 return
             _, response = self.roll_damage(expr)
             response += benny_msg
             await message.reply(response, mention_author=False)
             return
+
+        # Сложные выражения без взрыва: !d8+d6, !2d6+d4+2, !d100+d10-5
+        if content.startswith('!') and not content.endswith('!'):
+            expr = content[1:].replace(' ', '').lower()
+            if len(expr) <= 100 and re.match(r'^[+-]?(\d*d\d+|\d+)([+-](\d*d\d+|\d+))+$', expr):
+                ok, _, response = self.roll_expression(expr, explode=False)
+                if ok:
+                    await message.reply(response + benny_msg, mention_author=False)
+                else:
+                    await message.reply(response, mention_author=False)
+                return
 
 
 async def setup(bot):
